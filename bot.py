@@ -18,9 +18,14 @@ TELEGRAM_TOKEN   = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN"
 OPENAI_API_KEY   = os.getenv("OPENAI_API_KEY")
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
 PINECONE_INDEX   = os.getenv("PINECONE_INDEX_NAME") or "noor-dreams"
-# Matches below this similarity are ignored, so weak hits are not presented as "classical
-# sources". Assumes a cosine/dotproduct index (higher = better). Set to 0 to disable.
-PINECONE_MIN_SCORE = float(os.getenv("PINECONE_MIN_SCORE", "0.25"))
+# Retrieval calibration for index "noor-dreams" (cosine, text-embedding-3-small, 55.8k sentences).
+# Measured 2026-12-03 on 18 classic-symbol queries (ru/kk/en): all top-20 scores were 0.38-0.72,
+# so an absolute floor of 0.25 never filtered anything. On-topic English hits score 0.60-0.69;
+# ru/kk same-language hits are often off-topic (ru 0.42-0.62, kk 0.59-0.72 even when wrong).
+# So: absolute floor + a relative band below the best score, and always keep the best few.
+PINECONE_MIN_SCORE = float(os.getenv("PINECONE_MIN_SCORE", "0.35"))
+PINECONE_REL_BAND = float(os.getenv("PINECONE_REL_BAND", "0.08"))  # keep score >= best - band
+PINECONE_KEEP_TOP = int(os.getenv("PINECONE_KEEP_TOP", "3"))        # always keep the best N
 
 # Model settings (TEXT ONLY)
 EMBED_MODEL      = "text-embedding-3-small"
@@ -298,7 +303,10 @@ def _build_grouped_contexts(matches):
     Group sentences by symbol_id and keep up to PER_SYMBOL_MAX per symbol
     """
     buckets = {}
-    for m in matches or []:
+    scores = [s for s in ((m.get("score") if isinstance(m, dict) else getattr(m, "score", None))
+                          for m in (matches or [])) if s is not None]
+    best = max(scores) if scores else None
+    for rank, m in enumerate(matches or []):
         md = m.get("metadata", {}) if isinstance(m, dict) else (getattr(m, "metadata", {}) or {})
 
         symbol_id    = (md.get("symbol_id") or "symbol").strip()
@@ -308,8 +316,11 @@ def _build_grouped_contexts(matches):
         lang         = md.get("lang")
 
         score = m.get("score") if isinstance(m, dict) else getattr(m, "score", None)
-        if PINECONE_MIN_SCORE > 0 and score is not None and score < PINECONE_MIN_SCORE:
-            continue
+        if score is not None and rank >= PINECONE_KEEP_TOP:
+            if score < PINECONE_MIN_SCORE:
+                continue
+            if best is not None and score < best - PINECONE_REL_BAND:
+                continue
 
         if not sent_text:
             continue
@@ -355,48 +366,55 @@ def _translate_to_english(text: str) -> str:
 
 def retrieve_context(question: str, lang_code: str, top_k=TOP_K):
     """
-    Retrieve relevant context from Pinecone with multi-pass strategy:
-    1. Try same-language matches
-    2. Try cross-language matches
-    3. Try translating to English and searching
+    Retrieve relevant context from Pinecone.
+
+    English: same-language search only (embeddings are strong in English).
+    Russian/Kazakh: the English part of the index is much more reliable (e.g. "змея в прозрачной
+    воде" -> ru hits River/Mirage/Sword at 0.42-0.44, but the English query -> Snake at 0.62-0.68),
+    so we ALWAYS translate to English and search the English sentences first, then add the best
+    same-language sentences. Previously the English pass only ran when the same-language pass
+    found < 2 symbols, which practically never happened, so off-topic ru/kk excerpts were used.
     """
     emb = embed_texts([question])[0]
 
-    # Pass A: same-language
-    try:
-        matches = _query_with_filter(emb, {"lang": lang_code}, top_k)
-        contexts = _build_grouped_contexts(matches)
-        if len(contexts) >= MIN_CONTEXTS:
-            logger.info(f"Found {len(contexts)} contexts (same-language)")
-            return contexts
-    except Exception as e:
-        logger.error(f"Pinecone query error (filtered): {e}")
+    if lang_code == "en":
+        try:
+            contexts = _build_grouped_contexts(_query_with_filter(emb, {"lang": "en"}, UNFILTERED_TOP_K))
+            if contexts:
+                logger.info(f"Found {len(contexts)} contexts (en)")
+                return contexts[:6]
+        except Exception as e:
+            logger.error(f"Pinecone query error (en): {_safe_err(e)}")
 
-    # Pass B: unfiltered (cross-language)
-    try:
-        matches = _query_with_filter(emb, None, UNFILTERED_TOP_K)
-        contexts = _build_grouped_contexts(matches)
-        if contexts:
-            logger.info(f"Found {len(contexts)} contexts (cross-language)")
-            return contexts
-    except Exception as e:
-        logger.error(f"Pinecone query error (unfiltered): {e}")
-
-    # Pass C: translate to English and search
-    if TRANSLATE_FALLBACK:
+    contexts: List[str] = []
+    # Pass 1: translate to English and search the English sentences (primary for ru/kk)
+    if lang_code != "en" and TRANSLATE_FALLBACK:
         try:
             eng_q = _translate_to_english(question)
             emb_en = embed_texts([eng_q])[0]
-            matches = _query_with_filter(emb_en, {"lang": "en"}, UNFILTERED_TOP_K)
-            contexts = _build_grouped_contexts(matches)
-            if contexts:
-                logger.info(f"Found {len(contexts)} contexts (translated)")
-                return contexts
+            contexts += _build_grouped_contexts(_query_with_filter(emb_en, {"lang": "en"}, UNFILTERED_TOP_K))[:4]
         except Exception as e:
-            logger.error(f"Pinecone query error (translate→en): {e}")
+            logger.error(f"Pinecone query error (translate->en): {_safe_err(e)}")
 
-    logger.warning("No contexts found for question")
-    return []
+    # Pass 2: same-language sentences (adds native wording; secondary)
+    try:
+        same = _build_grouped_contexts(_query_with_filter(emb, {"lang": lang_code}, top_k))
+        contexts += same[:2]
+    except Exception as e:
+        logger.error(f"Pinecone query error (same-language): {_safe_err(e)}")
+
+    # Pass 3: unfiltered, only if nothing so far
+    if not contexts:
+        try:
+            contexts = _build_grouped_contexts(_query_with_filter(emb, None, UNFILTERED_TOP_K))[:6]
+        except Exception as e:
+            logger.error(f"Pinecone query error (unfiltered): {_safe_err(e)}")
+
+    if contexts:
+        logger.info(f"Found {len(contexts)} contexts ({lang_code})")
+    else:
+        logger.warning("No contexts found for question")
+    return contexts
 
 # ===== PROMPT BUILDING =====
 def build_system_prompt(lang: str, contexts: List[str]) -> str:
@@ -406,12 +424,15 @@ def build_system_prompt(lang: str, contexts: List[str]) -> str:
     joined = "\n---\n".join(contexts) if contexts else "[NO RELEVANT EXCERPTS]"
 
     return f"""
-You are an Islamic dream interpreter analyzing visions through classical Islamic sources. Follow these guidelines:
+You are an Islamic dream interpreter analyzing visions through classical Islamic sources (Ibn Sirin and the classical tradition). Follow these guidelines:
 
-STRICT RULES:
-1) RESPOND IN USER'S LANGUAGE: Always match the language of the dream question.
-2) USE ONLY CLASSICAL SOURCES: Draw only from these excerpts below. If you see exactly "[NO RELEVANT EXCERPTS]" then reply exactly: "{fb}"
-3) MODERN ITEMS: Map to classical symbols as needed, and label such mappings as (generalized).
+RULES:
+1) RESPOND IN USER'S LANGUAGE: Always match the language of the dream question. Excerpts may be in English; translate their meaning naturally.
+2) EXCERPTS FIRST: Base the interpretation on the excerpts below whenever they cover the dream's symbols. Ignore excerpts that are clearly about other symbols.
+3) WEAK OR MISSING EXCERPTS: If the excerpts do not cover a main symbol, still help: give a brief, cautious meaning from the well-known general Islamic dream tradition, worded as "in the classical tradition this is often understood as…". Never say the excerpts lack the interpretation and never refuse because of that.
+4) NO FABRICATED SOURCES: Do not quote or cite specific hadith, Quran verses, book titles or page numbers, and do not attribute exact quotes to scholars, unless that exact text is in the excerpts.
+5) MODERN ITEMS: Map to classical symbols as needed, and label such mappings as (generalized).
+6) Only if the message is not a dream or is unintelligible, reply: "{fb}"
 
 GENERALIZATION HINTS:
 {GENERALIZATION_HINTS.strip()}
@@ -440,13 +461,14 @@ PROHIBITED:
 - Technical details (sources, confidence levels)
 - Empty sections like "Uninterpreted Elements: None"
 - Mixing languages in response
-- Any interpretation not grounded in the excerpts above
+- Saying that the excerpts/sources do not contain the interpretation
+- Invented hadith, verse numbers or scholar quotes
 """.strip()
 
 def build_user_prompt(question: str, lang: str) -> str:
     """Build user prompt with question"""
     lang_name = LANG_NAME.get(lang, "English")
-    return f"Interpret this dream in {lang_name} using only the excerpts provided above: {question}"
+    return f"Interpret this dream in {lang_name}, grounded in the excerpts above: {question}"
 
 # ===== CALL OPENAI CHAT =====
 def interpret(question: str) -> str:
