@@ -172,6 +172,10 @@ def verify_token(authorization: Optional[str]) -> Optional[str]:
     except Exception as e:  # expired / bad signature / wrong project
         logger.info("token rejected: %s", type(e).__name__)
         raise GateError(401, "auth_invalid", "Invalid or expired sign-in token")
+    # Anonymous Firebase sessions (website journal) are free to mint: a new one per cleared
+    # browser would give a fresh free quota. Meter them like guests (per IP) instead.
+    if (decoded.get("firebase") or {}).get("sign_in_provider") == "anonymous":
+        return None
     return decoded["uid"]
 
 

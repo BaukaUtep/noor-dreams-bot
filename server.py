@@ -82,11 +82,15 @@ app.add_middleware(
         "https://dreamwisdom-firebase-46707352.firebaseapp.com",
         "https://dream-wisdom.com",
         "https://www.dream-wisdom.com",
+        # Firebase Hosting of the live site project (preview / default domains)
+        "https://dream-wisdom-d12c9.web.app",
+        "https://dream-wisdom-d12c9.firebaseapp.com",
     ],
     # More specific regex - only your exact Firebase project
     allow_origin_regex=r"^https://dreamwisdom-firebase-46707352-[a-z0-9]+\.(web\.app|firebaseapp\.com)$",
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "Accept"],
+    # Authorization: the website sends the Firebase ID token to /api/app/interpret
+    allow_headers=["Content-Type", "Accept", "Authorization"],
     allow_credentials=False,
     max_age=86400,
 )
@@ -157,8 +161,19 @@ async def api_interpret_post(request: Request, body: QueryBody):
     """
     global request_count, error_count
 
-    tag = ip_tag(get_client_ip(request))
+    client_ip = get_client_ip(request)
+    tag = ip_tag(client_ip)
     logger.info(f"POST /api/interpret ip={tag} length={len(body.message)}")
+
+    # Phase 2 (after the website moved to /api/app/interpret): meter the legacy anonymous
+    # endpoint with the same per-IP guest quota. Off by default so old app builds (<= vc29)
+    # keep working until LEGACY_INTERPRET_GATE=1 is set on Render.
+    legacy_res = None
+    if os.getenv("LEGACY_INTERPRET_GATE", "0") == "1":
+        try:
+            legacy_res = await run_in_threadpool(usage_gate.reserve, None, client_ip)
+        except usage_gate.GateError as e:
+            return JSONResponse(status_code=e.status, content={"code": e.code, "detail": e.detail})
 
     try:
         # interpret() is blocking (OpenAI/Pinecone): keep it off the event loop
@@ -170,12 +185,16 @@ async def api_interpret_post(request: Request, body: QueryBody):
     except ValueError as e:
         # Client error (invalid input)
         error_count += 1
+        if legacy_res:
+            await run_in_threadpool(usage_gate.refund, legacy_res)
         logger.warning(f"Validation error ip={tag}: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
 
     except Exception as e:
         # Server error (OpenAI/Pinecone issue)
         error_count += 1
+        if legacy_res:
+            await run_in_threadpool(usage_gate.refund, legacy_res)
         logger.error(f"Server error ip={tag}: {type(e).__name__}", exc_info=True)
         raise HTTPException(
             status_code=500,
@@ -208,7 +227,7 @@ async def api_app_interpret(request: Request, body: QueryBody):
         # interpret() is blocking (OpenAI/Pinecone): keep it off the event loop
         answer = await run_in_threadpool(interpret, body.message)
         request_count += 1
-        return {"answer": answer}
+        return {"answer": answer, "premium": res.premium}
     except ValueError as e:
         error_count += 1
         await run_in_threadpool(usage_gate.refund, res)
