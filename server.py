@@ -1,6 +1,8 @@
 # server.py (IMPROVED VERSION - Optimized for High Web Traffic)
 import logging
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, validator
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -9,6 +11,7 @@ from slowapi.errors import RateLimitExceeded
 
 # Import from bot.py
 from bot import interpret
+import usage_gate
 
 # ===== CONFIGURATION =====
 # Web API gets MORE traffic than Telegram bot
@@ -189,6 +192,45 @@ async def api_interpret_get(
     except Exception as e:
         error_count += 1
         logger.error(f"✗ Server error from {client_ip}: {str(e)}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to interpret your dream right now. Please try again in a moment."
+        )
+
+@app.post("/api/app/interpret")
+@limiter.limit(WEB_RATE_LIMIT)
+async def api_app_interpret(request: Request, body: QueryBody):
+    """
+    Mobile-app endpoint with a SERVER-SIDE free limit (cannot be reset by reinstalling).
+
+    Authorization: Bearer <Firebase ID token>  -> counted per uid.
+    No token -> counted per client IP (guest).
+    Responses: 200 {"answer"} | 401 {"code":"auth_invalid"} | 402 {"code":"limit_reached"}
+               | 429 {"code":"daily_cap"|"rate_limited"} | 400 | 500
+    /api/interpret (used by the website) is unchanged.
+    """
+    global request_count, error_count
+    client_ip = get_remote_address(request)
+    try:
+        res = await run_in_threadpool(
+            usage_gate.reserve, request.headers.get("authorization"), client_ip
+        )
+    except usage_gate.GateError as e:
+        return JSONResponse(status_code=e.status, content={"code": e.code, "detail": e.detail})
+
+    try:
+        # interpret() is blocking (OpenAI/Pinecone): keep it off the event loop
+        answer = await run_in_threadpool(interpret, body.message)
+        request_count += 1
+        return {"answer": answer}
+    except ValueError as e:
+        error_count += 1
+        await run_in_threadpool(usage_gate.refund, res)
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        error_count += 1
+        await run_in_threadpool(usage_gate.refund, res)
+        logger.error(f"App interpret error from {client_ip}: {str(e)}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail="Unable to interpret your dream right now. Please try again in a moment."

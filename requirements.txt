@@ -53,3 +53,4 @@ python-multipart
 slowapi>=0.1.9
 
 
+firebase-admin>=6.5.0
