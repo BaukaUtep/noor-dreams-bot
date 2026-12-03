@@ -1,12 +1,13 @@
 # server.py (IMPROVED VERSION - Optimized for High Web Traffic)
+import hashlib
 import logging
-from fastapi import FastAPI, HTTPException, Query, Request
+import os
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, validator
 from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 
 # Import from bot.py
@@ -35,8 +36,37 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ===== RATE LIMITER =====
-limiter = Limiter(key_func=get_remote_address)
-app = FastAPI(title="DreamWisdom API")
+def get_client_ip(request: Request) -> str:
+    """Real client IP behind Render + Cloudflare.
+
+    Without this every user looks like the proxy IP (shared rate limit / shared guest
+    quota). Cloudflare overwrites CF-Connecting-IP, so it cannot be spoofed by a client
+    that goes through Cloudflare; otherwise fall back to the first X-Forwarded-For hop,
+    then to the socket peer."""
+    h = request.headers
+    ip = (h.get("cf-connecting-ip") or "").strip()
+    if not ip:
+        ip = (h.get("x-forwarded-for") or "").split(",")[0].strip()
+    if not ip:
+        ip = request.client.host if request.client else "unknown"
+    return ip[:64]
+
+
+def ip_tag(ip: str) -> str:
+    """Short salted hash for logs (no raw IPs in logs)."""
+    salt = os.getenv("GUEST_HASH_SALT", "dw-guest")
+    return hashlib.sha256(f"log|{salt}|{ip}".encode()).hexdigest()[:8]
+
+
+limiter = Limiter(key_func=lambda request: ip_tag(get_client_ip(request)))  # hashed: slowapi logs the key
+# /docs, /redoc and /openapi.json are disabled in production. Set ENABLE_DOCS=1 to turn on.
+_DOCS_ON = os.getenv("ENABLE_DOCS", "0") == "1"
+app = FastAPI(
+    title="DreamWisdom API",
+    docs_url="/docs" if _DOCS_ON else None,
+    redoc_url="/redoc" if _DOCS_ON else None,
+    openapi_url="/openapi.json" if _DOCS_ON else None,
+)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
@@ -95,8 +125,7 @@ def root():
         "status": "running",
         "endpoints": {
             "health": "/health",
-            "interpret_post": "/api/interpret (POST)",
-            "interpret_get": "/api/interpret?message=... (GET)"
+            "interpret_post": "/api/interpret (POST)"
         }
     }
 
@@ -128,70 +157,26 @@ async def api_interpret_post(request: Request, body: QueryBody):
     """
     global request_count, error_count
 
-    client_ip = get_remote_address(request)
-    logger.info(f"POST /api/interpret from {client_ip}, length: {len(body.message)}")
+    tag = ip_tag(get_client_ip(request))
+    logger.info(f"POST /api/interpret ip={tag} length={len(body.message)}")
 
     try:
-        answer = interpret(body.message)
+        # interpret() is blocking (OpenAI/Pinecone): keep it off the event loop
+        answer = await run_in_threadpool(interpret, body.message)
         request_count += 1
-        logger.info(f"✓ Success: {client_ip}")
+        logger.info(f"Success ip={tag}")
         return {"answer": answer}
 
     except ValueError as e:
         # Client error (invalid input)
         error_count += 1
-        logger.warning(f"✗ Validation error from {client_ip}: {str(e)}")
+        logger.warning(f"Validation error ip={tag}: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
 
     except Exception as e:
         # Server error (OpenAI/Pinecone issue)
         error_count += 1
-        logger.error(f"✗ Server error from {client_ip}: {str(e)}", exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to interpret your dream right now. Please try again in a moment."
-        )
-
-@app.get("/api/interpret")
-@limiter.limit(WEB_RATE_LIMIT)  # 30 requests per minute
-async def api_interpret_get(
-    request: Request,
-    message: str = Query(
-        ...,
-        min_length=MIN_MESSAGE_LENGTH,
-        max_length=MAX_MESSAGE_LENGTH,
-        description="The dream text to interpret (text only)"
-    )
-):
-    """
-    Interpret a dream using GET method (TEXT ONLY)
-
-    Model: gpt-6-luna (text-only, no images or voice)
-    Rate limit: 30 requests per minute per IP
-    Max message length: 500 characters
-
-    Example:
-    /api/interpret?message=I dreamed of flying birds
-    """
-    global request_count, error_count
-
-    client_ip = get_remote_address(request)
-    logger.info(f"GET /api/interpret from {client_ip}, length: {len(message)}")
-
-    try:
-        answer = interpret(message.strip())
-        request_count += 1
-        logger.info(f"✓ Success: {client_ip}")
-        return {"answer": answer}
-
-    except ValueError as e:
-        error_count += 1
-        logger.warning(f"✗ Validation error from {client_ip}: {str(e)}")
-        raise HTTPException(status_code=400, detail=str(e))
-
-    except Exception as e:
-        error_count += 1
-        logger.error(f"✗ Server error from {client_ip}: {str(e)}", exc_info=True)
+        logger.error(f"Server error ip={tag}: {type(e).__name__}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail="Unable to interpret your dream right now. Please try again in a moment."
@@ -210,7 +195,8 @@ async def api_app_interpret(request: Request, body: QueryBody):
     /api/interpret (used by the website) is unchanged.
     """
     global request_count, error_count
-    client_ip = get_remote_address(request)
+    client_ip = get_client_ip(request)
+    tag = ip_tag(client_ip)
     try:
         res = await run_in_threadpool(
             usage_gate.reserve, request.headers.get("authorization"), client_ip
@@ -230,7 +216,7 @@ async def api_app_interpret(request: Request, body: QueryBody):
     except Exception as e:
         error_count += 1
         await run_in_threadpool(usage_gate.refund, res)
-        logger.error(f"App interpret error from {client_ip}: {str(e)}", exc_info=True)
+        logger.error(f"App interpret error ip={tag}: {type(e).__name__}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail="Unable to interpret your dream right now. Please try again in a moment."

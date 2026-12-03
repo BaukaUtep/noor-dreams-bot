@@ -59,4 +59,5 @@ class T(unittest.TestCase):
     def test_dry_run(s):
         g.ENFORCE=False; g.reserve("Bearer u9","a",1)
         assert g.reserve("Bearer u9","a",2).reserved is False
-unittest.main(verbosity=1)
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

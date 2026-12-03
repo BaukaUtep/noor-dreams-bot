@@ -6,6 +6,7 @@ import re
 import signal
 import sys
 import logging
+import hashlib
 from typing import List
 from collections import defaultdict
 
@@ -16,7 +17,10 @@ from pinecone import Pinecone
 TELEGRAM_TOKEN   = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 OPENAI_API_KEY   = os.getenv("OPENAI_API_KEY")
 PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
-PINECONE_INDEX   = "noor-dreams"
+PINECONE_INDEX   = os.getenv("PINECONE_INDEX_NAME") or "noor-dreams"
+# Matches below this similarity are ignored, so weak hits are not presented as "classical
+# sources". Assumes a cosine/dotproduct index (higher = better). Set to 0 to disable.
+PINECONE_MIN_SCORE = float(os.getenv("PINECONE_MIN_SCORE", "0.25"))
 
 # Model settings (TEXT ONLY)
 EMBED_MODEL      = "text-embedding-3-small"
@@ -77,6 +81,43 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
+
+
+class _RedactFilter(logging.Filter):
+    """Never let the Telegram token (it is part of every Telegram URL) reach the logs."""
+
+    def filter(self, record):
+        try:
+            msg = record.getMessage()
+            tokens = [t for t in (TELEGRAM_TOKEN,) if t]
+            changed = False
+            for t in tokens:
+                if t in msg:
+                    msg = msg.replace(t, "<redacted>")
+                    changed = True
+            msg2 = re.sub(r"bot\d{6,}:[A-Za-z0-9_-]{20,}", "bot<redacted>", msg)
+            if msg2 != msg or changed:
+                record.msg, record.args = msg2, None
+        except Exception:
+            pass
+        return True
+
+
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_RedactFilter())
+
+
+def _safe_err(e: Exception) -> str:
+    """Exception text with any Telegram token/URL removed."""
+    txt = f"{type(e).__name__}: {e}"
+    if TELEGRAM_TOKEN:
+        txt = txt.replace(TELEGRAM_TOKEN, "<redacted>")
+    return re.sub(r"https://api\.telegram\.org/\S+", "https://api.telegram.org/<redacted>", txt)
+
+
+def _chat_tag(chat_id) -> str:
+    """Pseudonymous chat id for logs."""
+    return hashlib.sha256(f"tg|{chat_id}".encode()).hexdigest()[:8]
 
 # ===== VALIDATE ENVIRONMENT =====
 if not OPENAI_API_KEY:
@@ -147,10 +188,10 @@ def get_updates(offset=None, timeout=TELEGRAM_TIMEOUT):
         logger.debug("get_updates timeout (normal for long polling)")
         return []
     except requests.exceptions.RequestException as e:
-        logger.error(f"get_updates request error: {e}")
+        logger.error(f"get_updates request error: {_safe_err(e)}")
         return []
     except Exception as e:
-        logger.error(f"get_updates unexpected error: {e}")
+        logger.error(f"get_updates unexpected error: {_safe_err(e)}")
         return []
 
 def send_message(chat_id: int, text: str):
@@ -159,7 +200,7 @@ def send_message(chat_id: int, text: str):
     TEXT ONLY - no images, voice, or other media
     """
     if not text:
-        logger.warning(f"Attempted to send empty message to {chat_id}")
+        logger.warning(f"Attempted to send empty message to {_chat_tag(chat_id)}")
         return
 
     try:
@@ -199,10 +240,10 @@ def send_message(chat_id: int, text: str):
                 if i < len(chunks) - 1:
                     time.sleep(0.5)  # Avoid rate limits
 
-            logger.info(f"Sent long message to {chat_id} in {len(chunks)} parts")
+            logger.info(f"Sent long message to {_chat_tag(chat_id)} in {len(chunks)} parts")
 
     except Exception as e:
-        logger.error(f"send_message error for chat {chat_id}: {e}")
+        logger.error(f"send_message error for chat {_chat_tag(chat_id)}: {_safe_err(e)}")
 
 # ===== LANGUAGE DETECTION =====
 def detect_language(text: str) -> str:
@@ -265,6 +306,10 @@ def _build_grouped_contexts(matches):
         sent_idx     = md.get("sentence_index", "?")
         sent_text    = (md.get("text") or md.get("sentence_text") or md.get("content") or "").strip()
         lang         = md.get("lang")
+
+        score = m.get("score") if isinstance(m, dict) else getattr(m, "score", None)
+        if PINECONE_MIN_SCORE > 0 and score is not None and score < PINECONE_MIN_SCORE:
+            continue
 
         if not sent_text:
             continue
@@ -417,7 +462,7 @@ def interpret(question: str) -> str:
         raise ValueError(f"Dream too long (maximum {MAX_MESSAGE_LENGTH} characters)")
 
     lang = detect_language(question)
-    logger.info(f"Question: '{question[:50]}...' | Detected language: {LANG_NAME.get(lang, 'unknown')} ({lang})")
+    logger.info(f"Question length={len(question)} | Detected language: {LANG_NAME.get(lang, 'unknown')} ({lang})")
 
     contexts = retrieve_context(question, lang)
     logger.info(f"Retrieved {len(contexts)} context blocks")
@@ -497,7 +542,7 @@ def main():
                 if not chat_id or not text:
                     continue
 
-                logger.info(f"Message from {chat_id}: {text[:50]}...")
+                logger.info(f"Message from {_chat_tag(chat_id)} length={len(text)}")
 
                 # Handle /start command
                 if text.startswith("/start"):
@@ -519,7 +564,7 @@ def main():
                         chat_id,
                         f"⏳ Please wait {int(remaining)+1} seconds before sending another dream."
                     )
-                    logger.warning(f"Rate limit: chat {chat_id}, {remaining:.1f}s remaining")
+                    logger.warning(f"Rate limit: chat {_chat_tag(chat_id)}, {remaining:.1f}s remaining")
                     continue
 
                 # Validate message length
@@ -529,7 +574,7 @@ def main():
                         f"❌ Dream too long ({len(text)} characters).\n\n"
                         f"Please keep it under {MAX_MESSAGE_LENGTH} characters."
                     )
-                    logger.warning(f"Message too long from {chat_id}: {len(text)} chars")
+                    logger.warning(f"Message too long from {_chat_tag(chat_id)}: {len(text)} chars")
                     continue
 
                 if len(text.strip()) < MIN_MESSAGE_LENGTH:
@@ -546,12 +591,12 @@ def main():
                 try:
                     answer = interpret(text)
                     send_message(chat_id, answer)
-                    logger.info(f"✓ Success: chat {chat_id}")
+                    logger.info(f"Success: chat {_chat_tag(chat_id)}")
 
                 except ValueError as e:
                     # Client error (validation)
                     send_message(chat_id, f"❌ {str(e)}")
-                    logger.warning(f"Validation error for {chat_id}: {e}")
+                    logger.warning(f"Validation error for {_chat_tag(chat_id)}: {e}")
 
                 except Exception as e:
                     # Server error
@@ -560,7 +605,7 @@ def main():
                         "❌ Sorry, I encountered an error while interpreting your dream.\n\n"
                         "Please try again in a moment."
                     )
-                    logger.error(f"✗ Error for chat {chat_id}: {e}", exc_info=True)
+                    logger.error(f"Error for chat {_chat_tag(chat_id)}: {_safe_err(e)}")
 
             # Save offset after processing all updates
             if offset:
@@ -573,7 +618,7 @@ def main():
             break
 
         except Exception as e:
-            logger.error(f"Main loop error: {e}", exc_info=True)
+            logger.error(f"Main loop error: {_safe_err(e)}")
             time.sleep(5)  # Wait before retrying
 
 if __name__ == "__main__":
