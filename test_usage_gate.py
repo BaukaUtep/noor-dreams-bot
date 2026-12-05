@@ -17,6 +17,12 @@ class Mem:
         return False,v[1]
     def refund(s,k,now):
         v=s._roll(k,now); v[1]=max(0,v[1]-1)
+    credits={}
+    def consume_credit(s,uid):
+        c=s.credits.get(uid,0)
+        if c<=0: return False,0
+        s.credits[uid]=c-1; return True,c-1
+    def refund_credit(s,uid): s.credits[uid]=s.credits.get(uid,0)+1
 
 class T(unittest.TestCase):
     def setUp(s):
@@ -59,5 +65,34 @@ class T(unittest.TestCase):
     def test_dry_run(s):
         g.ENFORCE=False; g.reserve("Bearer u9","a",1)
         assert g.reserve("Bearer u9","a",2).reserved is False
+    def test_teaser_requested_guest_no_free_use(s):
+        r=g.reserve(None,"7.7.7.7",100,want_teaser=True); assert r.locked and r.key.startswith("t_")
+        assert g.reserve(None,"7.7.7.7",101).reserved and not g.reserve(None,"7.7.7.7",101).locked
+    def test_teaser_cap(s):
+        g.TEASER_DAILY_CAP=2
+        for i in range(2): assert g.reserve("Bearer t1","a",100+i,want_teaser=True).locked
+        with s.assertRaises(g.GateError) as c: g.reserve("Bearer t1","a",110,want_teaser=True)
+        assert c.exception.status==402
+        g.TEASER_DAILY_CAP=10
+    def test_premium_ignores_teaser(s):
+        s.prem.add("pp"); r=g.reserve("Bearer pp","a",100,want_teaser=True)
+        assert r.premium and not r.locked
+    def test_credit_used_over_limit_and_refund(s):
+        s.m.credits={"c1":1}
+        g.reserve("Bearer c1","a",100)                  # free use
+        r=g.reserve("Bearer c1","a",101); assert r.credit and r.credits_left==0 and not r.locked
+        g.refund(r); assert s.m.credits["c1"]==1
+    def test_credit_beats_teaser(s):
+        s.m.credits={"c2":2}
+        r=g.reserve("Bearer c2","a",100,want_teaser=True); assert r.credit and not r.locked
+    def test_enforced_no_teaser_flag_still_402_for_app(s):
+        g.TEASER_ON_LIMIT=False
+        g.reserve("Bearer a1","a",100)
+        with s.assertRaises(g.GateError): g.reserve("Bearer a1","a",101)
+    def test_teaser_on_limit_env(s):
+        g.TEASER_ON_LIMIT=True
+        g.reserve("Bearer a2","a",100)
+        assert g.reserve("Bearer a2","a",101).locked
+        g.TEASER_ON_LIMIT=False
 if __name__ == "__main__":
     unittest.main(verbosity=1)

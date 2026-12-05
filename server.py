@@ -11,7 +11,7 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
 # Import from bot.py
-from bot import interpret
+from bot import interpret, interpret_teaser
 import usage_gate
 
 # ===== CONFIGURATION =====
@@ -98,6 +98,9 @@ app.add_middleware(
 # ===== REQUEST MODELS =====
 class QueryBody(BaseModel):
     message: str
+    # Website only: client-side free counter is exhausted -> return a locked teaser
+    # (unless the user is premium or has purchased credits). Ignored by /api/interpret.
+    teaser: bool = False
 
     @validator('message')
     def validate_message(cls, v):
@@ -209,7 +212,7 @@ async def api_app_interpret(request: Request, body: QueryBody):
 
     Authorization: Bearer <Firebase ID token>  -> counted per uid.
     No token -> counted per client IP (guest).
-    Responses: 200 {"answer"} | 401 {"code":"auth_invalid"} | 402 {"code":"limit_reached"}
+    Responses: 200 {"answer"} | 200 {"answer": verdict, "locked": true, "tone"} (teaser) | 401 {"code":"auth_invalid"} | 402 {"code":"limit_reached"}
                | 429 {"code":"daily_cap"|"rate_limited"} | 400 | 500
     /api/interpret (used by the website) is unchanged.
     """
@@ -218,16 +221,26 @@ async def api_app_interpret(request: Request, body: QueryBody):
     tag = ip_tag(client_ip)
     try:
         res = await run_in_threadpool(
-            usage_gate.reserve, request.headers.get("authorization"), client_ip
+            usage_gate.reserve, request.headers.get("authorization"), client_ip, None, body.teaser
         )
     except usage_gate.GateError as e:
         return JSONResponse(status_code=e.status, content={"code": e.code, "detail": e.detail})
 
     try:
+        if res.locked:
+            # Over the free limit: short verdict only; the full answer is never generated here.
+            t = await run_in_threadpool(interpret_teaser, body.message)
+            request_count += 1
+            return {"answer": t["verdict"], "locked": True, "tone": t["tone"],
+                    "code": "limit_reached", "premium": False}
         # interpret() is blocking (OpenAI/Pinecone): keep it off the event loop
         answer = await run_in_threadpool(interpret, body.message)
         request_count += 1
-        return {"answer": answer, "premium": res.premium}
+        out = {"answer": answer, "premium": res.premium}
+        if res.credit:
+            out["credit_used"] = True
+            out["credits_left"] = res.credits_left
+        return out
     except ValueError as e:
         error_count += 1
         await run_in_threadpool(usage_gate.refund, res)

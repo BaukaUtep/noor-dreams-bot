@@ -511,6 +511,53 @@ def interpret(question: str) -> str:
         logger.error(f"OpenAI API error: {e}")
         raise
 
+# ===== TEASER (website funnel: over-limit users see only the verdict) =====
+TEASER_MAX_TOKENS = int(os.getenv("TEASER_MAX_TOKENS", "160"))
+
+
+def interpret_teaser(question: str) -> dict:
+    """Short verdict for a locked answer: {"tone": "good"|"warning"|"mixed", "verdict": str}.
+    Uses the same retrieval as interpret() so the verdict matches the full answer, but asks
+    for 1-2 sentences only (cheaper). The full interpretation is NOT generated or returned."""
+    import json as _json
+
+    question = question.strip()
+    if len(question) < MIN_MESSAGE_LENGTH or len(question) > MAX_MESSAGE_LENGTH:
+        raise ValueError("Invalid dream length")
+    lang = detect_language(question)
+    lang_name = LANG_NAME.get(lang, "English")
+    contexts = retrieve_context(question, lang)
+    system_prompt = build_system_prompt(lang, contexts) + f"""
+
+TEASER MODE (overrides RESPONSE FORMAT):
+Return ONLY a JSON object: {{"tone": "good" | "warning" | "mixed", "verdict": "..."}}
+- tone: overall sign of the dream in the classical tradition (good = glad tidings, warning = caution/test, mixed).
+- verdict: 1-2 short sentences in {lang_name}: the overall sign and its main theme, without the detailed
+  symbol-by-symbol meaning and without advice (the user unlocks those separately). No sources.
+"""
+    chat = openai_client.chat.completions.create(
+        model=CHAT_MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Dream ({lang_name}): {question}"},
+        ],
+        max_completion_tokens=TEASER_MAX_TOKENS,
+        reasoning_effort="none",
+        temperature=0.2,
+        timeout=OPENAI_TIMEOUT,
+    )
+    raw = (chat.choices[0].message.content or "").strip()
+    m = re.search(r"\{.*\}", raw, re.S)
+    try:
+        data = _json.loads(m.group(0) if m else raw)
+    except Exception:
+        data = {"tone": "mixed", "verdict": raw.split("\n")[0][:300]}
+    tone = data.get("tone") if data.get("tone") in ("good", "warning", "mixed") else "mixed"
+    verdict = str(data.get("verdict") or "").strip()[:400]
+    if not verdict:
+        raise RuntimeError("empty teaser")
+    return {"tone": tone, "verdict": verdict}
+
 # ===== MAIN BOT LOOP =====
 def signal_handler(sig, frame):
     """Handle graceful shutdown"""

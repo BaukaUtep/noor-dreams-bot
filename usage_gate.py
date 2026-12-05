@@ -19,8 +19,9 @@ the same reads the app does) OR an active RevenueCat entitlement `dream_wisdom_p
 (REST v1, REVENUECAT_SECRET_KEY). The app logs RevenueCat in with the Firebase uid, so
 RevenueCat's app_user_id == uid.
 
-Firestore use: reads users/{uid} (+ users/{uid}/meta/billing) and reads/writes ONLY the NEW
-collection botUsage/. Nothing else is written.
+Firestore use: reads users/{uid} (+ users/{uid}/meta/billing), reads/writes botUsage/ and,
+for one-time purchases, decrements users/{uid}/meta/billing.credits (credited by the Paddle
+webhook). Over-limit website requests may get a locked "teaser" (see TEASER_* below).
 """
 from __future__ import annotations
 
@@ -44,6 +45,13 @@ PREMIUM_DAILY_CAP = int(os.getenv("PREMIUM_DAILY_CAP", "100"))
 ENTITLEMENT_ID = os.getenv("REVENUECAT_ENTITLEMENT_ID", "dream_wisdom_premium")
 FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "dream-wisdom-d12c9")
 FAIL_OPEN = os.getenv("USAGE_GATE_FAIL_OPEN", "1") == "1"
+# Website funnel: over-limit users get a short server-generated verdict ("teaser") instead of a
+# hard 402. Only when the client asks for it (body.teaser=true, website) or TEASER_ON_LIMIT=1.
+# Keep TEASER_ON_LIMIT=0 while old app builds (which do not know `locked`) are in use.
+TEASER_ON_LIMIT = os.getenv("TEASER_ON_LIMIT", "0") == "1"
+TEASER_DAILY_CAP = int(os.getenv("TEASER_DAILY_CAP", "10"))  # cheap anti-abuse cap per key
+# One-time purchases: users/{uid}/meta/billing.credits (Admin-only doc, clients cannot write).
+CREDITS_ENABLED = os.getenv("CREDITS_ENABLED", "1") == "1"
 ENFORCE = os.getenv("USAGE_GATE_ENFORCE", "0") == "1"  # default 0 = log only (dry run); set 1 to enforce
 PREMIUM_CACHE_SECONDS = 60
 
@@ -60,6 +68,9 @@ class Reservation:
     premium: bool
     count: int
     reserved: bool    # False when gate is disabled / failed open
+    credit: bool = False       # paid with one purchased credit (refund -> credit back)
+    credits_left: Optional[int] = None
+    locked: bool = False       # over limit: return a teaser verdict only, not the full answer
 
 
 class Store(Protocol):
@@ -71,6 +82,11 @@ class Store(Protocol):
         """Increment if count < cap (premium path). Returns (ok, count)."""
 
     def refund(self, key: str, now: float) -> None: ...
+
+    def consume_credit(self, uid: str) -> tuple[bool, int]:
+        """Atomically decrement users/{uid}/meta/billing.credits if > 0. Returns (ok, left)."""
+
+    def refund_credit(self, uid: str) -> None: ...
 
 
 # ---------------------------------------------------------------- Firestore backend
@@ -115,6 +131,28 @@ class FirestoreStore:
         def fn(c):
             return True, max(0, c - 1)
         self._txn(key, now, fn)
+
+    def _billing_ref(self, uid: str):
+        return self.db.collection("users").document(uid).collection("meta").document("billing")
+
+    def consume_credit(self, uid):
+        fs = self.fs
+        ref = self._billing_ref(uid)
+
+        @fs.transactional
+        def run(txn):
+            snap = ref.get(transaction=txn)
+            credits = int((snap.to_dict() or {}).get("credits", 0) or 0) if snap.exists else 0
+            if credits <= 0:
+                return False, 0
+            txn.set(ref, {"credits": credits - 1, "creditsUpdatedAt": time.time()}, merge=True)
+            return True, credits - 1
+
+        return run(self.db.transaction())
+
+    def refund_credit(self, uid):
+        from google.cloud.firestore import Increment  # type: ignore
+        self._billing_ref(uid).set({"credits": Increment(1)}, merge=True)
 
 
 # ---------------------------------------------------------------- init (lazy)
@@ -237,8 +275,23 @@ def is_premium(uid: str, now: Optional[float] = None) -> bool:
 
 
 # ---------------------------------------------------------------- public API
-def reserve(authorization: Optional[str], client_ip: str, now: Optional[float] = None) -> Reservation:
-    """Raise GateError(401/402) or return a Reservation. Call before the OpenAI request."""
+def _teaser(key: str, now: float) -> Reservation:
+    ok, n = _store.force_increment("t_" + key, TEASER_DAILY_CAP, now)
+    if not ok:
+        raise GateError(402, "limit_reached", "Free limit reached. Sign in or subscribe to Premium.")
+    return Reservation("t_" + key, False, n, True, locked=True)
+
+
+def reserve(
+    authorization: Optional[str],
+    client_ip: str,
+    now: Optional[float] = None,
+    want_teaser: bool = False,
+) -> Reservation:
+    """Raise GateError(401/402/429) or return a Reservation. Call before the OpenAI request.
+
+    want_teaser=True (website, client counter exhausted): premium / credits still get the full
+    answer; everyone else gets a locked teaser without spending a free use."""
     now = now or time.time()
     try:
         uid = verify_token(authorization)  # GateError(401) passes through
@@ -246,19 +299,32 @@ def reserve(authorization: Optional[str], client_ip: str, now: Optional[float] =
             _init_firebase()
         if uid is None:
             key = client_key_for_ip(client_ip)
+            if want_teaser:
+                return _teaser(key, now)
             ok, count = _store.reserve(key, GUEST_DAILY_LIMIT, now)
             if ok or not ENFORCE:
                 return Reservation(key, False, count, ok)
+            if TEASER_ON_LIMIT:
+                return _teaser(key, now)
             raise GateError(402, "limit_reached", "Free limit reached. Sign in or subscribe to Premium.")
 
-        ok, count = _store.reserve(uid, FREE_LIMIT, now)
-        if ok:
-            return Reservation(uid, False, count, True)
+        count = 0
+        if not want_teaser:
+            ok, count = _store.reserve(uid, FREE_LIMIT, now)
+            if ok:
+                return Reservation(uid, False, count, True)
         if is_premium(uid, now):
             ok2, count2 = _store.force_increment(uid, PREMIUM_DAILY_CAP, now)
             if ok2:
                 return Reservation(uid, True, count2, True)
             raise GateError(429, "daily_cap", "Daily request cap reached. Try again tomorrow.")
+        if CREDITS_ENABLED:
+            okc, left = _store.consume_credit(uid)
+            if okc:
+                logger.info("credit used uid=%s left=%s", uid[:6], left)
+                return Reservation(uid, False, count, True, credit=True, credits_left=left)
+        if want_teaser or (ENFORCE and TEASER_ON_LIMIT):
+            return _teaser(uid, now)
         if not ENFORCE:
             logger.info("DRY-RUN: would block uid=%s", uid[:6])
             return Reservation(uid, False, count, False)
@@ -276,6 +342,9 @@ def refund(res: Reservation, now: Optional[float] = None) -> None:
     if not res.reserved or not res.key:
         return
     try:
+        if res.credit:
+            _store.refund_credit(res.key)
+            return
         _store.refund(res.key, now or time.time())
     except Exception as e:
         logger.warning("refund failed: %s", type(e).__name__)
